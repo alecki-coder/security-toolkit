@@ -52,6 +52,8 @@ TOP_PORTS = [
     6379, 8000, 8080, 8081, 8443, 8888, 9000, 9200, 27017,
 ]
 HTTP_PORTS = {80, 3000, 5000, 8000, 8080, 8081, 8888, 9000}
+SENSITIVE_PORTS = {21, 23, 3306, 3389, 5432, 445}
+SENSITIVE_PORTS = {21, 23, 3306, 3389, 5432, 445}
 TLS_PORTS = {443, 8443}
 FALLBACK_SERVICES = {
     3000: "http-alt", 3389: "rdp", 5000: "http-alt", 5985: "winrm",
@@ -801,32 +803,60 @@ async def pipeline_scan_host(host, ip, concurrency=100, timeout=1.5):
 
 def pipeline_enumerate(domain, threads=50):
     print(f"[*] Step 1/4: enumerating subdomains of {domain} ...")
+
+    # Resolve the root domain on its own first, so it never depends on
+    # crt.sh or the brute-force pool succeeding.
+    root_host, root_ips = resolve_host(domain)
+    live = {}
+    if root_ips:
+        live[root_host] = root_ips
+        print(f"[*]   root domain resolves: {domain} -> {', '.join(root_ips)}")
+    else:
+        print(f"[*]   root domain '{domain}' does not resolve; it may still "
+              f"have live subdomains below")
+
     candidates = crtsh_subdomains(domain) or set()
     candidates |= {f"{w}.{domain}" for w in SUB_WORDS}
-    candidates.add(domain)
-    live = {}
+    candidates.discard(domain)
+
     with ThreadPoolExecutor(max_workers=threads) as pool:
         futures = [pool.submit(resolve_host, h) for h in sorted(candidates)]
         for future in as_completed(futures):
             host, ips = future.result()
             if ips:
                 live[host] = ips
-    print(f"[*]   found {len(live)} live host(s)")
+
+    print(f"[*]   found {len(live)} live host(s) total")
     return live
 
 
-def pipeline_scan_all(live_hosts):
-    print(f"[*] Step 2/4: port-scanning {len(live_hosts)} host(s) ...")
+def pipeline_scan_all(live_hosts, host_parallelism=5):
+    print(f"[*] Step 2/4: port-scanning {len(live_hosts)} host(s) "
+          f"({host_parallelism} hosts at a time) ...")
+
+    hosts = list(live_hosts.items())
+    total = len(hosts)
+    done = 0
+    results = {}
 
     async def run_all():
-        results = {}
-        for host, ips in live_hosts.items():
-            results[host] = await pipeline_scan_host(host, ips[0])
-            if results[host]:
-                print(f"      {host}: {len(results[host])} open port(s)")
-        return results
+        nonlocal done
+        host_sem = asyncio.Semaphore(host_parallelism)
 
-    results = asyncio.run(run_all())
+        async def bounded(host, ips):
+            nonlocal done
+            host_results = await pipeline_scan_host(host, ips[0])
+            done += 1
+            tag = f"{len(host_results)} open port(s)" if host_results else "no open ports"
+            print(f"    [{done}/{total}] {host}: {tag}")
+            return host, host_results
+
+        tasks = [bounded(host, ips) for host, ips in hosts]
+        for finished in asyncio.as_completed(tasks):
+            host, host_results = await finished
+            results[host] = host_results
+
+    asyncio.run(run_all())
     print(f"[*]   found {sum(len(v) for v in results.values())} open port(s) total")
     return results
 
@@ -884,13 +914,68 @@ def pipeline_lookup_cves(port_results):
     return findings
 
 
+def pipeline_score_host(host, ports, header_audits, cve_findings):
+    """Return (level, reasons) where level is High/Medium/Low/Info."""
+    reasons = []
+    score = 0
+
+    for port, _ in ports:
+        if port in SENSITIVE_PORTS:
+            score += 2
+            reasons.append(f"sensitive service exposed on port {port}")
+
+    for port, _ in ports:
+        key = f"{host}:{port}"
+        if key in cve_findings:
+            score += 3
+            reasons.append(f"possible CVE match on port {port}")
+
+    for port, _ in ports:
+        scheme = "https" if port in TLS_PORTS else "http"
+        url = f"{scheme}://{host}" + (f":{port}" if port not in (80, 443) else "")
+        entry = header_audits.get(url)
+        if entry and entry[0]:
+            score += 1
+            reasons.append(f"{len(entry[0])} missing security header(s) on {url}")
+
+    if score >= 5:
+        level = "High"
+    elif score >= 3:
+        level = "Medium"
+    elif score >= 1:
+        level = "Low"
+    else:
+        level = "Info"
+    return level, reasons
 def pipeline_build_report(domain, live_hosts, port_results, header_audits, cve_findings):
+    total_ports = sum(len(p) for p in port_results.values())
+    total_cves = sum(len(v) for v in cve_findings.values())
+    scored = {h: pipeline_score_host(h, port_results.get(h, []), header_audits, cve_findings)
+             for h in live_hosts}
+    high = sum(1 for lvl, _ in scored.values() if lvl == "High")
+    medium = sum(1 for lvl, _ in scored.values() if lvl == "Medium")
+
     lines = [f"# Recon report: {domain}",
             f"\nGenerated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
-            "> For education and authorized testing only.\n",
-            "## 1. Subdomains\n", f"{len(live_hosts)} live host(s) found.\n"]
+            "> For education and authorized testing only.\n"]
+
+    lines.append("## Executive summary\n")
+    lines.append("| Metric | Count |")
+    lines.append("|--------|-------|")
+    lines.append(f"| Live hosts | {len(live_hosts)} |")
+    lines.append(f"| Open ports | {total_ports} |")
+    lines.append(f"| Web endpoints audited | {len(header_audits)} |")
+    lines.append(f"| Possible CVE matches | {total_cves} |")
+    lines.append(f"| Hosts rated High | {high} |")
+    lines.append(f"| Hosts rated Medium | {medium} |")
+
+    lines.append("\n## 1. Subdomains\n")
+    lines.append(f"{len(live_hosts)} live host(s) found.\n")
+    lines.append("| Host | IP(s) | Severity |")
+    lines.append("|------|-------|----------|")
     for host, ips in sorted(live_hosts.items()):
-        lines.append(f"- `{host}` -> {', '.join(ips)}")
+        level, _ = scored.get(host, ("Info", []))
+        lines.append(f"| `{host}` | {', '.join(ips)} | {level} |")
 
     lines.append("\n## 2. Open ports\n")
     any_ports = False
@@ -898,22 +983,30 @@ def pipeline_build_report(domain, live_hosts, port_results, header_audits, cve_f
         if not ports:
             continue
         any_ports = True
-        lines.append(f"\n**{host}**")
+        level, reasons = scored.get(host, ("Info", []))
+        lines.append(f"\n**{host}** - Severity: **{level}**")
+        if reasons:
+            lines.append("  - " + "; ".join(reasons))
+        lines.append("")
+        lines.append("| Port | Banner |")
+        lines.append("|------|--------|")
         for port, banner in ports:
-            tail = f" -- {banner}" if banner else ""
-            lines.append(f"- {port}/tcp open{tail}")
+            lines.append(f"| {port}/tcp | {banner or '(no banner)'} |")
     if not any_ports:
         lines.append("No open ports found.")
 
     lines.append("\n## 3. Security headers\n")
     if header_audits:
+        lines.append("| Endpoint | Status |")
+        lines.append("|----------|--------|")
         for url, (missing, error) in sorted(header_audits.items()):
             if error:
-                lines.append(f"- `{url}`: could not connect ({error})")
+                status = f"could not connect ({error})"
             elif missing:
-                lines.append(f"- `{url}`: missing {', '.join(missing)}")
+                status = f"missing {', '.join(missing)}"
             else:
-                lines.append(f"- `{url}`: all key headers present")
+                status = "all key headers present"
+            lines.append(f"| `{url}` | {status} |")
     else:
         lines.append("No web ports found to audit.")
 
@@ -927,21 +1020,24 @@ def pipeline_build_report(domain, live_hosts, port_results, header_audits, cve_f
         lines.append("No matches found.")
 
     lines.append("\n---\n*Generated by security-toolkit. "
-                 "CVE matches are leads to verify manually.*")
+                 "Severity ratings are a rough heuristic, not a certified "
+                 "risk assessment. CVE matches are leads to verify manually.*")
     return "\n".join(lines)
 
 
 def cmd_pipeline(args):
-    domain = args.domain.strip().lower()
+    domain = clean_target(args.domain)
     start = time.time()
     live_hosts = pipeline_enumerate(domain)
     if not live_hosts:
-        print("[!] No live hosts found, stopping.", file=sys.stderr)
+        print(f"[!] '{domain}' has no DNS record at all (root domain and "
+              "every guessed subdomain failed to resolve). Check the "
+              "spelling or your internet connection.", file=sys.stderr)
         sys.exit(1)
     hosts_to_scan = dict(list(live_hosts.items())[: args.max_hosts])
     if len(live_hosts) > args.max_hosts:
         print(f"[*] Limiting port scan to {args.max_hosts} of {len(live_hosts)} hosts")
-    port_results = pipeline_scan_all(hosts_to_scan)
+    port_results = pipeline_scan_all(hosts_to_scan, host_parallelism=args.host_parallelism)
     header_audits = pipeline_audit_headers(port_results)
     cve_findings = {} if args.skip_cve else pipeline_lookup_cves(port_results)
     report = pipeline_build_report(domain, live_hosts, port_results, header_audits, cve_findings)
@@ -1004,6 +1100,7 @@ def main():
     p5.add_argument("domain")
     p5.add_argument("-o", "--output", default="recon-report.md")
     p5.add_argument("--max-hosts", type=int, default=15)
+    p5.add_argument("--host-parallelism", type=int, default=5)
     p5.add_argument("--skip-cve", action="store_true")
     p5.set_defaults(func=cmd_pipeline)
 
